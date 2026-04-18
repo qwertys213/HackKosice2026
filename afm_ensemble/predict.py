@@ -21,7 +21,7 @@ from .metrics import compute_group_metrics, compute_scan_metrics
 from .models import AttentionMILClassifier, MultiScaleMILClassifier, create_whole_image_model
 from .runtime import ensure_runtime_context, record_step, update_artifact_index
 from .tta import apply_d4_image, apply_d4_patch_bag, d4_variants
-from .utils import choose_device, ensure_dir, entropy_from_probs, load_json, margin_from_probs, save_json
+from .utils import choose_device, ensure_dir, entropy_from_probs, load_json, margin_from_probs, progress_print, save_json
 
 
 def _family_type(config: dict[str, Any], family_name: str) -> str:
@@ -141,7 +141,12 @@ def _predict_image_family(
     probabilities = []
     family_root = Path(config["data"]["models_root"]) / family_name
     family_type = _family_type(config, family_name)
-    for checkpoint_path in sorted(family_root.glob("split_*/model.pt")):
+    checkpoint_paths = sorted(family_root.glob("split_*/model.pt"))
+    for checkpoint_index, checkpoint_path in enumerate(checkpoint_paths, start=1):
+        progress_print(
+            f"[predict:{family_name}] checkpoint {checkpoint_index}/{len(checkpoint_paths)} "
+            f"({checkpoint_path.parent.name})"
+        )
         model, temperature = _load_image_model(family_name, checkpoint_path, config)
         model.to(device)
         raw_probabilities = _collect_image_probabilities(model, loader, device, family_type, config)
@@ -161,7 +166,11 @@ def _predict_lightgbm_family(
     feature_frame = manifest.merge(texture_features, on="sample_id", how="inner")
     probabilities = []
     family_root = Path(config["data"]["models_root"]) / family_name
-    for model_path in sorted(family_root.glob("split_*/model.txt")):
+    model_paths = sorted(family_root.glob("split_*/model.txt"))
+    for model_index, model_path in enumerate(model_paths, start=1):
+        progress_print(
+            f"[predict:{family_name}] model {model_index}/{len(model_paths)} ({model_path.parent.name})"
+        )
         split_root = model_path.parent
         feature_columns = load_json(split_root / "feature_columns.json")["feature_columns"]
         model = lgb.Booster(model_file=str(model_path))
@@ -225,7 +234,11 @@ def _predict_catboost_family(
     feature_frame, _ = _metadata_prediction_matrix(manifest, config)
     probabilities = []
     family_root = Path(config["data"]["models_root"]) / family_name
-    for model_path in sorted(family_root.glob("split_*/model.cbm")):
+    model_paths = sorted(family_root.glob("split_*/model.cbm"))
+    for model_index, model_path in enumerate(model_paths, start=1):
+        progress_print(
+            f"[predict:{family_name}] model {model_index}/{len(model_paths)} ({model_path.parent.name})"
+        )
         split_root = model_path.parent
         meta = load_json(split_root / "feature_columns.json")
         feature_columns = meta["feature_columns"]
@@ -254,7 +267,11 @@ def _predict_linear_family(
     if family_name == "linear_texture":
         texture_features, _ = build_feature_tables_from_manifest(manifest, config)
         feature_frame = manifest.merge(texture_features, on="sample_id", how="inner")
-        for model_path in sorted(family_root.glob("split_*/model.pkl")):
+        model_paths = sorted(family_root.glob("split_*/model.pkl"))
+        for model_index, model_path in enumerate(model_paths, start=1):
+            progress_print(
+                f"[predict:{family_name}] model {model_index}/{len(model_paths)} ({model_path.parent.name})"
+            )
             split_root = model_path.parent
             with model_path.open("rb") as handle:
                 payload = pickle.load(handle)
@@ -265,7 +282,11 @@ def _predict_linear_family(
             probabilities.append(scaler.transform_probabilities(raw_probabilities))
     else:
         feature_frame, _ = _metadata_prediction_matrix(manifest, config)
-        for model_path in sorted(family_root.glob("split_*/model.pkl")):
+        model_paths = sorted(family_root.glob("split_*/model.pkl"))
+        for model_index, model_path in enumerate(model_paths, start=1):
+            progress_print(
+                f"[predict:{family_name}] model {model_index}/{len(model_paths)} ({model_path.parent.name})"
+            )
             split_root = model_path.parent
             with model_path.open("rb") as handle:
                 payload = pickle.load(handle)
@@ -292,7 +313,8 @@ def predict_families(
     family_names: list[str],
 ) -> dict[str, np.ndarray]:
     family_probabilities: dict[str, np.ndarray] = {}
-    for family_name in family_names:
+    for index, family_name in enumerate(family_names, start=1):
+        progress_print(f"[predict] family {index}/{len(family_names)}: {family_name}")
         family_type = _family_type(config, family_name)
         if family_type in {"whole_image", "patch_mil", "multiscale_mil"}:
             family_probabilities[family_name] = _predict_image_family(config, family_name, manifest)
@@ -304,6 +326,7 @@ def predict_families(
             family_probabilities[family_name] = _predict_linear_family(config, family_name, manifest)
         else:
             raise ValueError(f"Unknown family name {family_name}")
+        progress_print(f"[predict] family {family_name} completed")
     return family_probabilities
 
 
@@ -329,6 +352,7 @@ def predict_ensemble(
 ) -> pd.DataFrame:
     config = ensure_runtime_context(config)
     inference_root = ensure_dir(Path(config["data"]["inference_root"]))
+    progress_print("[predict] starting ensemble inference")
     if dataset_root is not None:
         manifest = prepare_manifest(
             config,
@@ -344,6 +368,7 @@ def predict_ensemble(
         output_root = ensure_dir(Path(config["data"]["predictions_root"]))
 
     family_names = family_names or list(config["stacker"]["families"])
+    progress_print(f"[predict] using {len(family_names)} family/families for {len(manifest)} sample(s)")
     family_predictions = predict_families(config, manifest, family_names)
 
     for family_name, probabilities in family_predictions.items():
@@ -358,6 +383,7 @@ def predict_ensemble(
     stacker = stacker_payload["model"]
     scaler = stacker_payload["scaler"]
     feature_names = stacker_payload["feature_names"]
+    progress_print("[predict] running stacker inference")
     matrix = _build_stacker_matrix_from_family_predictions(family_predictions, feature_names)
     probabilities = stacker.predict_proba(scaler.transform(matrix))
 
@@ -391,4 +417,5 @@ def predict_ensemble(
         },
     )
     update_artifact_index(config)
+    progress_print(f"[predict] completed -> {output_path}")
     return predictions

@@ -1,0 +1,8 @@
+training:
+  device: cuda
+
+families:
+  lightgbm_texture:
+    device_type: gpu
+  catboost_metadata:
+    task_type: GPU

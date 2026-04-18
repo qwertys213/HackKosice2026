@@ -10,6 +10,7 @@ from .reporting import compare_experiments, generate_experiment_report
 from .runtime import build_runtime_config, initialize_experiment, record_step, update_artifact_index
 from .splits import build_group_holdout_splits
 from .training import generate_oof_predictions, train_base_family, train_stacker
+from .utils import progress_print
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,7 +108,19 @@ def _parse_split_ids(raw_value: str) -> list[int] | None:
     return [int(item) for item in values] if values else None
 
 
+def _progress_prefix(config: dict) -> str:
+    runtime = config.get("runtime", {})
+    experiment = runtime.get("experiment", "default")
+    profile = runtime.get("profile", "")
+    return f"[{experiment}/{profile}]" if profile else f"[{experiment}]"
+
+
+def _announce(config: dict, message: str) -> None:
+    progress_print(f"{_progress_prefix(config)} {message}")
+
+
 def _run_build_splits(config: dict, kind: str) -> None:
+    _announce(config, f"Building {kind} split set(s)...")
     manifest = load_manifest(config)
     if kind in {"all", "outer"}:
         build_group_holdout_splits(config, manifest, split_kind="outer")
@@ -123,20 +136,39 @@ def _run_build_splits(config: dict, kind: str) -> None:
         ],
         details={"kind": kind},
     )
+    _announce(config, f"Finished building {kind} split set(s).")
 
 
 def _run_train_pipeline(config: dict, family_names: list[str] | None) -> None:
-    prepare_manifest(config)
+    _announce(config, "Starting training pipeline.")
+    _announce(config, "[1/7] Preparing manifest...")
+    manifest = prepare_manifest(config)
+    _announce(
+        config,
+        (
+            f"Prepared manifest with {len(manifest)} samples across "
+            f"{manifest['group_key'].nunique()} groups."
+        ),
+    )
+    _announce(config, "[2/7] Building outer and stacker splits...")
     _run_build_splits(config, kind="all")
-    manifest = load_manifest(config)
-    warm_cache(config, manifest)
+    _announce(config, "[3/7] Warming preprocessing and feature cache...")
+    cache_stats = warm_cache(config, manifest)
+    _announce(config, f"Finished cache warmup. Writes={cache_stats['writes']} Hits={cache_stats['hits']}.")
     selected_families = family_names or list(config["stacker"]["families"])
-    for family_name in selected_families:
+    total_families = len(selected_families)
+    _announce(config, f"[4/7] Training {total_families} base family/families...")
+    for index, family_name in enumerate(selected_families, start=1):
+        _announce(config, f"Base family {index}/{total_families}: {family_name}")
         train_base_family(config, family_name)
+    _announce(config, "[5/7] Generating out-of-fold predictions...")
     generate_oof_predictions(config, selected_families)
+    _announce(config, "[6/7] Training stacker...")
     train_stacker(config, selected_families)
+    _announce(config, "[7/7] Running ensemble inference and report generation...")
     predict_ensemble(config, family_names=selected_families)
     generate_experiment_report(config, selected_families)
+    _announce(config, "Training pipeline complete.")
 
 
 def main() -> None:
@@ -152,36 +184,50 @@ def main() -> None:
         argv=list(vars(args).items()),
     )
     initialize_experiment(config)
+    _announce(config, f"Initialized command '{args.command}'")
 
     if args.command == "prepare_manifest":
-        prepare_manifest(config)
+        manifest = prepare_manifest(config)
+        _announce(config, f"Prepared manifest with {len(manifest)} samples.")
     elif args.command == "build_splits":
         _run_build_splits(config, args.kind)
     elif args.command == "train_base":
+        _announce(config, f"Training base family '{args.family}'...")
         train_base_family(config, args.family, split_ids=_parse_split_ids(args.splits))
+        _announce(config, f"Finished base family '{args.family}'.")
     elif args.command == "generate_oof":
+        _announce(config, "Generating out-of-fold predictions...")
         generate_oof_predictions(config, family_names=_parse_csv_argument(args.families))
+        _announce(config, "Finished out-of-fold prediction generation.")
     elif args.command == "train_stacker":
+        _announce(config, "Training stacker...")
         train_stacker(config, family_names=_parse_csv_argument(args.families))
+        _announce(config, "Finished stacker training.")
     elif args.command == "predict":
+        _announce(config, "Running ensemble prediction...")
         predict_ensemble(
             config,
             manifest_path=Path(args.manifest) if args.manifest else None,
             dataset_root=Path(args.dataset_root) if args.dataset_root else None,
             family_names=_parse_csv_argument(args.families),
         )
+        _announce(config, "Finished ensemble prediction.")
     elif args.command == "warm_cache":
+        _announce(config, "Warming preprocessing and feature cache...")
         manifest = load_manifest(config, manifest_path=Path(args.manifest) if args.manifest else None)
-        warm_cache(config, manifest)
+        cache_stats = warm_cache(config, manifest)
         save_cache_stats(config)
         record_step(config, "warm_cache", "completed", outputs=[str(Path(config["data"]["cache_metrics_path"]))])
+        _announce(config, f"Finished cache warmup. Writes={cache_stats['writes']} Hits={cache_stats['hits']}.")
     elif args.command == "train_pipeline":
         _run_train_pipeline(config, family_names=_parse_csv_argument(args.families))
     elif args.command == "report":
+        _announce(config, "Generating report...")
         if args.compare:
             compare_experiments(config, _parse_csv_argument(args.compare) or [])
         else:
             generate_experiment_report(config)
+        _announce(config, "Finished report generation.")
     else:
         raise ValueError(f"Unsupported command: {args.command}")
 
@@ -190,4 +236,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

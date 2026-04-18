@@ -67,6 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_backoff": True,
         "min_batch_size": 1,
         "max_gradient_accumulation": 16,
+        "fallback_tabular_gpu_to_cpu": True,
     },
     "augmentations": {
         "horizontal_flip": 0.5,
@@ -143,6 +144,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "bagging_fraction": 0.85,
             "bagging_freq": 1,
             "lambda_l2": 1.0,
+            "device_type": "cpu",
+            "gpu_platform_id": -1,
+            "gpu_device_id": -1,
+            "gpu_use_dp": False,
         },
         "catboost_metadata": {
             "type": "catboost_metadata",
@@ -150,6 +155,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "learning_rate": 0.05,
             "depth": 6,
             "l2_leaf_reg": 3.0,
+            "task_type": "CPU",
+            "devices": "",
         },
         "linear_texture": {
             "type": "linear_texture",
@@ -214,4 +221,3 @@ def load_config(config_path: str | Path | None) -> dict[str, Any]:
     if config_path:
         config = merge_dicts(config, load_yaml_config(config_path))
     return resolve_paths(config, Path.cwd())
-

@@ -56,6 +56,17 @@ training:
   auto_backoff: true
   min_batch_size: 1
   max_gradient_accumulation: 16
+  fallback_tabular_gpu_to_cpu: true
+
+families:
+  lightgbm_texture:
+    device_type: cpu
+    gpu_platform_id: -1
+    gpu_device_id: -1
+    gpu_use_dp: false
+  catboost_metadata:
+    task_type: CPU
+    devices: ""
 
 inference:
   tta_enabled: false
@@ -73,4 +84,3 @@ stacker:
   max_iter: 3000
   class_weight: balanced
   c: 1.0
-

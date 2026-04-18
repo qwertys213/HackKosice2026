@@ -11,7 +11,7 @@ from sklearn.metrics import normalized_mutual_info_score
 from .constants import ID_TO_NORMALIZED_CLASS_NAME, WHITELISTED_METADATA_FIELDS
 from .manifest import load_manifest
 from .runtime import ensure_runtime_context, record_step, update_artifact_index
-from .utils import ensure_dir, flatten_metrics, load_json, save_json
+from .utils import ensure_dir, flatten_metrics, load_json, progress_print, save_json
 
 
 def _safe_load_json(path: Path, default: Any) -> Any:
@@ -84,6 +84,7 @@ def generate_experiment_report(
     config = ensure_runtime_context(config)
     reports_root = ensure_dir(Path(config["data"]["reports_root"]))
     family_names = family_names or list(config["stacker"]["families"])
+    progress_print(f"[report] generating report for {len(family_names)} family/families")
     manifest = load_manifest(config)
     manifest_stats = _safe_load_json(Path(config["data"]["manifest_stats_path"]), {})
     manifest_drop_audit = _safe_load_json(Path(config["data"]["manifest_drop_audit_path"]), {})
@@ -197,6 +198,7 @@ def generate_experiment_report(
         details={"families": family_names},
     )
     update_artifact_index(config)
+    progress_print(f"[report] completed -> {reports_root / 'summary.md'}")
     return {
         "family_metrics_path": str(reports_root / "family_metrics.csv"),
         "stacker_metrics_path": str(reports_root / "stacker_metrics.json"),

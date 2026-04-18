@@ -43,6 +43,7 @@ from .utils import (
     flatten_metrics,
     load_json,
     margin_from_probs,
+    progress_print,
     save_json,
     set_seed,
 )
@@ -70,6 +71,39 @@ def _split_model_dir(config: dict[str, Any], family_name: str, split_id: int) ->
 
 def _prediction_dir(config: dict[str, Any], family_name: str) -> Path:
     return ensure_dir(Path(config["data"]["predictions_root"]) / family_name)
+
+
+def _family_progress_prefix(family_name: str, split_id: int | None = None) -> str:
+    prefix = f"[train_base:{family_name}]"
+    if split_id is not None:
+        prefix = f"{prefix}[split_{split_id:02d}]"
+    return prefix
+
+
+def _metric_summary(metrics: dict[str, Any]) -> str:
+    macro_f1 = float(metrics.get("macro_f1", metrics.get("macro_f1_mean", 0.0)))
+    group_macro_f1 = float(metrics.get("group_macro_f1", metrics.get("group_macro_f1_mean", 0.0)))
+    return f"macro_f1={macro_f1:.4f} group_macro_f1={group_macro_f1:.4f}"
+
+
+def _tabular_gpu_fallback_enabled(config: dict[str, Any]) -> bool:
+    return bool(config.get("training", {}).get("fallback_tabular_gpu_to_cpu", True))
+
+
+def _looks_like_gpu_runtime_error(error: Exception) -> bool:
+    message = str(error).lower()
+    gpu_markers = (
+        "gpu",
+        "cuda",
+        "opencl",
+        "device_type",
+        "device type",
+        "driver version is insufficient",
+        "tree learner was not enabled",
+        "not compiled with gpu",
+        "requested gpu devices",
+    )
+    return any(marker in message for marker in gpu_markers)
 
 
 def _compute_sample_weights(frame: pd.DataFrame) -> np.ndarray:
@@ -328,6 +362,13 @@ def _fit_image_model_once(
     val_dataset = _create_dataset(val_frame, config, family_type, training=False)
     train_loader = _create_data_loader(train_dataset, train_frame, batch_size, True, num_workers)
     val_loader = _create_data_loader(val_dataset, val_frame, batch_size, False, num_workers)
+    progress_prefix = _family_progress_prefix(family_name, split_id)
+    progress_print(
+        f"{progress_prefix} device={device} family_type={family_type} "
+        f"train_samples={len(train_frame)} val_samples={len(val_frame)} "
+        f"batch_size={batch_size} grad_accum={gradient_accumulation} "
+        f"train_batches={len(train_loader)} val_batches={len(val_loader)}"
+    )
 
     model = _create_model(config, family_name)
     model.to(device)
@@ -367,7 +408,8 @@ def _fit_image_model_once(
         metrics = _evaluate_predictions(val_frame, outputs["probabilities"])
         metrics["train_loss"] = train_loss
         metrics["epoch"] = epoch
-        if metrics["macro_f1"] > best_metric:
+        improved = metrics["macro_f1"] > best_metric
+        if improved:
             best_metric = metrics["macro_f1"]
             best_payload = {
                 "state_dict": {key: value.detach().cpu() for key, value in model.state_dict().items()},
@@ -379,7 +421,17 @@ def _fit_image_model_once(
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
+        progress_print(
+            f"{progress_prefix} epoch {epoch + 1}/{max_epochs} "
+            f"train_loss={train_loss:.4f} {_metric_summary(metrics)} "
+            f"best_macro_f1={best_metric:.4f} "
+            f"{'improved' if improved else f'no_improve={epochs_without_improvement}/{patience}'}"
+        )
         if epochs_without_improvement >= patience:
+            progress_print(
+                f"{progress_prefix} early stopping after epoch {epoch + 1} "
+                f"(patience={patience}, best_epoch={int(best_payload['epoch']) + 1 if best_payload else epoch + 1})"
+            )
             break
 
     if best_payload is None:
@@ -439,6 +491,10 @@ def _fit_image_model_once(
             "tta_enabled": bool(config["inference"].get("tta_enabled", False)),
         },
     )
+    progress_print(
+        f"{progress_prefix} completed best_epoch={int(best_payload['epoch']) + 1} "
+        f"{_metric_summary(calibrated_metrics)}"
+    )
     return calibrated_metrics
 
 
@@ -488,12 +544,149 @@ def _fit_image_model_for_split(
                 max_gradient_accumulation,
                 max(1, int(np.ceil(initial_batch_size / batch_size))),
             )
+            progress_print(
+                f"{_family_progress_prefix(family_name, split_id)} encountered OOM; "
+                f"retrying with batch_size={batch_size} grad_accum={gradient_accumulation}"
+            )
             _cleanup_after_failure(device)
 
 
 def _load_texture_feature_frame(config: dict[str, Any], manifest: pd.DataFrame) -> pd.DataFrame:
     texture_features, _ = load_feature_tables(config, manifest=manifest)
     return manifest[["sample_id"]].merge(texture_features, on="sample_id", how="inner")
+
+
+def _lightgbm_training_params(
+    config: dict[str, Any],
+    family_name: str,
+    split_id: int,
+) -> dict[str, Any]:
+    family_config = _family_config(config, family_name)
+    device_type = str(family_config.get("device_type", "cpu")).lower()
+    if device_type not in {"cpu", "gpu", "cuda"}:
+        raise ValueError(f"Unsupported LightGBM device_type: {device_type}")
+    params = {
+        "objective": "multiclass",
+        "num_class": len(CLASS_NAME_TO_ID),
+        "metric": "multi_logloss",
+        "learning_rate": float(family_config["learning_rate"]),
+        "num_leaves": int(family_config["num_leaves"]),
+        "feature_fraction": float(family_config["feature_fraction"]),
+        "bagging_fraction": float(family_config["bagging_fraction"]),
+        "bagging_freq": int(family_config["bagging_freq"]),
+        "lambda_l2": float(family_config["lambda_l2"]),
+        "verbosity": -1,
+        "seed": int(config["seed"]) + split_id,
+        "device_type": device_type,
+    }
+    if device_type == "gpu":
+        params["gpu_platform_id"] = int(family_config.get("gpu_platform_id", -1))
+        params["gpu_device_id"] = int(family_config.get("gpu_device_id", -1))
+        params["gpu_use_dp"] = bool(family_config.get("gpu_use_dp", False))
+    return params
+
+
+def _train_lightgbm_with_optional_gpu_fallback(
+    config: dict[str, Any],
+    family_name: str,
+    split_id: int,
+    params: dict[str, Any],
+    train_dataset: lgb.Dataset,
+    val_dataset: lgb.Dataset,
+    num_boost_round: int,
+):
+    progress_prefix = _family_progress_prefix(family_name, split_id)
+    requested_device = str(params.get("device_type", "cpu"))
+    progress_print(f"{progress_prefix} LightGBM device_type={requested_device}")
+    try:
+        return lgb.train(
+            params,
+            train_dataset,
+            num_boost_round=num_boost_round,
+            valid_sets=[val_dataset],
+            callbacks=[lgb.early_stopping(stopping_rounds=25, verbose=False)],
+        )
+    except Exception as error:
+        if (
+            requested_device != "cpu"
+            and _tabular_gpu_fallback_enabled(config)
+            and _looks_like_gpu_runtime_error(error)
+        ):
+            progress_print(
+                f"{progress_prefix} LightGBM {requested_device} unavailable; retrying on CPU ({error})"
+            )
+            cpu_params = dict(params)
+            cpu_params["device_type"] = "cpu"
+            cpu_params.pop("gpu_platform_id", None)
+            cpu_params.pop("gpu_device_id", None)
+            cpu_params.pop("gpu_use_dp", None)
+            return lgb.train(
+                cpu_params,
+                train_dataset,
+                num_boost_round=num_boost_round,
+                valid_sets=[val_dataset],
+                callbacks=[lgb.early_stopping(stopping_rounds=25, verbose=False)],
+            )
+        raise
+
+
+def _catboost_model_kwargs(
+    config: dict[str, Any],
+    family_name: str,
+    split_id: int,
+    output_dir: Path,
+) -> dict[str, Any]:
+    family_config = _family_config(config, family_name)
+    task_type = str(family_config.get("task_type", "CPU")).upper()
+    if task_type not in {"CPU", "GPU"}:
+        raise ValueError(f"Unsupported CatBoost task_type: {task_type}")
+    model_kwargs = {
+        "loss_function": "MultiClass",
+        "eval_metric": "TotalF1",
+        "iterations": int(family_config["iterations"]),
+        "learning_rate": float(family_config["learning_rate"]),
+        "depth": int(family_config["depth"]),
+        "l2_leaf_reg": float(family_config["l2_leaf_reg"]),
+        "verbose": False,
+        "random_seed": int(config["seed"]) + split_id,
+        "train_dir": str(output_dir / "catboost_info"),
+        "task_type": task_type,
+    }
+    devices = str(family_config.get("devices", "")).strip()
+    if devices:
+        model_kwargs["devices"] = devices
+    return model_kwargs
+
+
+def _train_catboost_with_optional_gpu_fallback(
+    config: dict[str, Any],
+    family_name: str,
+    split_id: int,
+    model_kwargs: dict[str, Any],
+    train_pool: Pool,
+    val_pool: Pool,
+):
+    progress_prefix = _family_progress_prefix(family_name, split_id)
+    task_type = str(model_kwargs.get("task_type", "CPU")).upper()
+    devices = str(model_kwargs.get("devices", "")).strip()
+    progress_print(
+        f"{progress_prefix} CatBoost task_type={task_type}"
+        + (f" devices={devices}" if devices else "")
+    )
+    try:
+        model = CatBoostClassifier(**model_kwargs)
+        model.fit(train_pool, eval_set=val_pool, use_best_model=True, early_stopping_rounds=25, verbose=False)
+        return model
+    except Exception as error:
+        if task_type != "CPU" and _tabular_gpu_fallback_enabled(config) and _looks_like_gpu_runtime_error(error):
+            progress_print(f"{progress_prefix} CatBoost GPU unavailable; retrying on CPU ({error})")
+            cpu_model_kwargs = dict(model_kwargs)
+            cpu_model_kwargs["task_type"] = "CPU"
+            cpu_model_kwargs.pop("devices", None)
+            model = CatBoostClassifier(**cpu_model_kwargs)
+            model.fit(train_pool, eval_set=val_pool, use_best_model=True, early_stopping_rounds=25, verbose=False)
+            return model
+        raise
 
 
 def _load_metadata_feature_frame(
@@ -559,25 +752,15 @@ def _fit_lightgbm_for_split(
     sample_weights = _compute_sample_weights(train_data)
     train_dataset = lgb.Dataset(train_data[feature_columns], label=train_data["class_id"], weight=sample_weights)
     val_dataset = lgb.Dataset(val_data[feature_columns], label=val_data["class_id"])
-    params = {
-        "objective": "multiclass",
-        "num_class": len(CLASS_NAME_TO_ID),
-        "metric": "multi_logloss",
-        "learning_rate": float(family_config["learning_rate"]),
-        "num_leaves": int(family_config["num_leaves"]),
-        "feature_fraction": float(family_config["feature_fraction"]),
-        "bagging_fraction": float(family_config["bagging_fraction"]),
-        "bagging_freq": int(family_config["bagging_freq"]),
-        "lambda_l2": float(family_config["lambda_l2"]),
-        "verbosity": -1,
-        "seed": int(config["seed"]) + split_id,
-    }
-    model = lgb.train(
+    params = _lightgbm_training_params(config, family_name, split_id)
+    model = _train_lightgbm_with_optional_gpu_fallback(
+        config,
+        family_name,
+        split_id,
         params,
         train_dataset,
+        val_dataset,
         num_boost_round=int(family_config["num_boost_round"]),
-        valid_sets=[val_dataset],
-        callbacks=[lgb.early_stopping(stopping_rounds=25, verbose=False)],
     )
     raw_probabilities = model.predict(val_data[feature_columns], num_iteration=model.best_iteration)
     scaler = fit_temperature_scaler_from_probabilities(raw_probabilities, val_data["class_id"].to_numpy())
@@ -634,18 +817,15 @@ def _fit_catboost_for_split(
         cat_features=cat_features,
     )
     output_dir = _split_model_dir(config, family_name, split_id)
-    model = CatBoostClassifier(
-        loss_function="MultiClass",
-        eval_metric="TotalF1",
-        iterations=int(family_config["iterations"]),
-        learning_rate=float(family_config["learning_rate"]),
-        depth=int(family_config["depth"]),
-        l2_leaf_reg=float(family_config["l2_leaf_reg"]),
-        verbose=False,
-        random_seed=int(config["seed"]) + split_id,
-        train_dir=str(output_dir / "catboost_info"),
+    model_kwargs = _catboost_model_kwargs(config, family_name, split_id, output_dir)
+    model = _train_catboost_with_optional_gpu_fallback(
+        config,
+        family_name,
+        split_id,
+        model_kwargs,
+        train_pool,
+        val_pool,
     )
-    model.fit(train_pool, eval_set=val_pool, use_best_model=True, early_stopping_rounds=25, verbose=False)
     raw_probabilities = np.asarray(model.predict_proba(val_data[feature_columns]))
     scaler = fit_temperature_scaler_from_probabilities(raw_probabilities, val_data["class_id"].to_numpy())
     calibrated_probabilities = scaler.transform_probabilities(raw_probabilities)
@@ -829,20 +1009,31 @@ def train_base_family(
     manifest = load_manifest(config)
     splits = load_splits(config, split_kind="outer")
     split_ids = split_ids or [split["split_id"] for split in splits]
+    selected_splits = [split for split in splits if split["split_id"] in split_ids]
     metrics_by_split: list[dict[str, Any]] = []
     skipped_splits: list[int] = []
+    progress_prefix = _family_progress_prefix(family_name)
 
-    for split in splits:
-        if split["split_id"] not in split_ids:
-            continue
+    progress_print(f"{progress_prefix} starting {len(selected_splits)} split(s)")
+
+    for split_index, split in enumerate(selected_splits, start=1):
         skipped_metrics = _maybe_skip_split(config, family_name, split["split_id"])
         if skipped_metrics is not None:
             skipped_metrics["split_id"] = split["split_id"]
             metrics_by_split.append(skipped_metrics)
             skipped_splits.append(split["split_id"])
+            progress_print(
+                f"{progress_prefix} split {split_index}/{len(selected_splits)} "
+                f"(id={split['split_id']:02d}) skipped via --skip-existing"
+            )
             continue
         train_frame, val_frame = get_split_frames(manifest, split)
         family_type = _family_type(config, family_name)
+        progress_print(
+            f"{progress_prefix} split {split_index}/{len(selected_splits)} "
+            f"(id={split['split_id']:02d}) starting type={family_type} "
+            f"train={len(train_frame)} val={len(val_frame)}"
+        )
         if family_type in {"whole_image", "patch_mil", "multiscale_mil"}:
             metrics = _fit_image_model_for_split(config, family_name, split["split_id"], train_frame, val_frame)
         elif family_name == "lightgbm_texture":
@@ -857,6 +1048,10 @@ def train_base_family(
             raise ValueError(f"Unknown family: {family_name}")
         metrics["split_id"] = split["split_id"]
         metrics_by_split.append(metrics)
+        progress_print(
+            f"{progress_prefix} split {split_index}/{len(selected_splits)} "
+            f"(id={split['split_id']:02d}) completed {_metric_summary(metrics)}"
+        )
 
     summary = {
         "family_name": family_name,
@@ -879,6 +1074,10 @@ def train_base_family(
     )
     save_cache_stats(config)
     update_artifact_index(config)
+    progress_print(
+        f"{progress_prefix} summary {_metric_summary(summary)} "
+        f"skipped={len(skipped_splits)}/{len(selected_splits)}"
+    )
     return summary
 
 
@@ -896,12 +1095,15 @@ def generate_oof_predictions(
     output_root = ensure_dir(Path(config["data"]["predictions_root"]) / "oof")
     summaries: dict[str, Any] = {}
     labels, names = _class_labels_and_names()
+    progress_print(f"[generate_oof] starting {len(family_names)} family/families")
 
-    for family_name in family_names:
+    for index, family_name in enumerate(family_names, start=1):
+        progress_print(f"[generate_oof] family {index}/{len(family_names)}: {family_name}")
         output_path = output_root / f"{family_name}.csv"
         metrics_path = output_root / f"{family_name}.metrics.json"
         if config["runtime"].get("skip_existing", False) and output_path.exists() and metrics_path.exists():
             summaries[family_name] = load_json(metrics_path)
+            progress_print(f"[generate_oof] family {family_name} reused existing outputs")
             continue
         frames = []
         family_root = Path(config["data"]["models_root"]) / family_name
@@ -931,6 +1133,7 @@ def generate_oof_predictions(
         aggregated.to_csv(output_path, index=False)
         save_json(metrics_path, metrics)
         summaries[family_name] = metrics
+        progress_print(f"[generate_oof] family {family_name} completed {_metric_summary(metrics)}")
     save_json(output_root / "summary.json", summaries)
     record_step(
         config,
@@ -940,6 +1143,7 @@ def generate_oof_predictions(
         details={"families": family_names},
     )
     update_artifact_index(config)
+    progress_print("[generate_oof] completed")
     return summaries
 
 
@@ -985,6 +1189,7 @@ def _fit_stacker_model(config: dict[str, Any], matrix: np.ndarray, targets: np.n
 def train_stacker(config: dict[str, Any], family_names: list[str] | None = None) -> dict[str, Any]:
     config = ensure_runtime_context(config)
     family_names = family_names or list(config["stacker"]["families"])
+    progress_print(f"[train_stacker] starting with {len(family_names)} family/families")
     oof_root = Path(config["data"]["predictions_root"]) / "oof"
     oof_frames = {family_name: pd.read_csv(oof_root / f"{family_name}.csv") for family_name in family_names}
     stacker_frame, feature_names = _build_stacker_frame(oof_frames, family_names)
@@ -1000,6 +1205,7 @@ def train_stacker(config: dict[str, Any], family_names: list[str] | None = None)
         and metrics_path.exists()
         and (stacker_root / "stacker_final.pkl").exists()
     ):
+        progress_print("[train_stacker] reused existing stacker outputs")
         return load_json(metrics_path)
 
     stacker_splits = load_splits(config, split_kind="stacker")
@@ -1007,7 +1213,11 @@ def train_stacker(config: dict[str, Any], family_names: list[str] | None = None)
     split_metrics: list[dict[str, Any]] = []
     labels, names = _class_labels_and_names()
 
-    for split in stacker_splits:
+    for split_index, split in enumerate(stacker_splits, start=1):
+        progress_print(
+            f"[train_stacker] eval split {split_index}/{len(stacker_splits)} "
+            f"(id={split['split_id']:02d})"
+        )
         split_root = ensure_dir(stacker_root / "eval" / f"split_{split['split_id']:02d}")
         val_mask = stacker_frame["sample_id"].isin(split["validation_samples"])
         train_mask = ~val_mask
@@ -1030,6 +1240,10 @@ def train_stacker(config: dict[str, Any], family_names: list[str] | None = None)
         save_json(split_root / "metrics.json", metrics)
         eval_frames.append(split_frame)
         split_metrics.append(metrics)
+        progress_print(
+            f"[train_stacker] eval split {split_index}/{len(stacker_splits)} "
+            f"(id={split['split_id']:02d}) completed {_metric_summary(metrics)}"
+        )
 
     combined_eval = pd.concat(eval_frames, axis=0, ignore_index=True)
     probability_columns = [column for column in combined_eval.columns if column.startswith("prob_")]
@@ -1078,4 +1292,5 @@ def train_stacker(config: dict[str, Any], family_names: list[str] | None = None)
         details={"families": family_names},
     )
     update_artifact_index(config)
+    progress_print(f"[train_stacker] completed {_metric_summary(metrics)}")
     return metrics

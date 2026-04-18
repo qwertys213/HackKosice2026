@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from .runtime import ensure_runtime_context
-from .utils import ensure_dir, load_json, save_json, slugify
+from .utils import ensure_dir, load_json, progress_print, save_json, slugify
 
 
 _CACHE_STATS = {
@@ -132,6 +132,12 @@ def load_cache_stats(path: str | Path) -> dict[str, Any]:
     return load_json(file_path)
 
 
+def _cache_progress_interval(total_rows: int) -> int:
+    if total_rows <= 10:
+        return 1
+    return max(1, min(25, total_rows // 10))
+
+
 def warm_cache(config: dict[str, Any], manifest: pd.DataFrame) -> dict[str, Any]:
     from .features import build_feature_tables
     from .preprocessing import build_patch_canvas, build_square_input, build_whole_input
@@ -140,8 +146,14 @@ def warm_cache(config: dict[str, Any], manifest: pd.DataFrame) -> dict[str, Any]
     reset_cache_stats()
     families = list(config["stacker"]["families"])
     family_types = {config["families"][family_name]["type"] for family_name in families if family_name in config["families"]}
+    total_rows = int(len(manifest))
+    interval = _cache_progress_interval(total_rows)
 
-    for row in manifest.itertuples(index=False):
+    progress_print(
+        f"[warm_cache] Starting cache warmup for {total_rows} sample(s) across {len(families)} family/families."
+    )
+
+    for index, row in enumerate(manifest.itertuples(index=False), start=1):
         row_dict = row._asdict()
         if "whole_image" in family_types or "multiscale_mil" in family_types:
             build_whole_input(row_dict, config)
@@ -149,10 +161,18 @@ def warm_cache(config: dict[str, Any], manifest: pd.DataFrame) -> dict[str, Any]
             build_patch_canvas(row_dict, config)
         if config["preprocessing"].get("cache_square_arrays", True):
             build_square_input(row_dict, config)
+        if index == 1 or index == total_rows or index % interval == 0:
+            stats = get_cache_stats()
+            progress_print(
+                f"[warm_cache] Processed {index}/{total_rows} sample(s) | "
+                f"hits={stats['hits']} writes={stats['writes']}"
+            )
 
     if any(config["families"][family_name]["type"] in {"lightgbm_texture", "catboost_metadata", "linear_texture", "linear_metadata"} for family_name in families):
+        progress_print("[warm_cache] Building cached tabular feature tables...")
         build_feature_tables(config, manifest=manifest)
 
     stats = get_cache_stats()
     save_cache_stats(config)
+    progress_print(f"[warm_cache] Completed. hits={stats['hits']} misses={stats['misses']} writes={stats['writes']}")
     return stats

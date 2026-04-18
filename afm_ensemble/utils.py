@@ -138,3 +138,6 @@ def flatten_metrics(prefix: str, metrics: dict[str, Any]) -> dict[str, Any]:
             flat[current_key] = value
     return flat
 
+
+def progress_print(message: str) -> None:
+    print(message, flush=True)
