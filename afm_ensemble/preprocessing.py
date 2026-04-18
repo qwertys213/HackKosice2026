@@ -48,8 +48,40 @@ def load_required_stack(
     return np.stack(arrays, axis=0)
 
 
+def flatten_row_background(channel: np.ndarray) -> np.ndarray:
+    medians = np.median(channel, axis=1, keepdims=True)
+    flattened = channel - medians
+    return flattened
+
+
+def fit_plane(channel: np.ndarray, threshold_pct: float = 75.0) -> np.ndarray:
+    height, width = channel.shape
+    y, x = np.mgrid[0:height, 0:width]
+    
+    # We only want to fit the background substrate, avoiding tall cells.
+    threshold = np.percentile(channel, threshold_pct)
+    mask = channel < threshold
+    if not np.any(mask):
+        mask = np.ones_like(channel, dtype=bool)
+
+    X = np.c_[x[mask], y[mask], np.ones(np.sum(mask))]
+    Z = channel[mask]
+    
+    try:
+        C, _, _, _ = np.linalg.lstsq(X, Z, rcond=None)
+        plane = C[0]*x + C[1]*y + C[2]
+        return channel - plane
+    except np.linalg.LinAlgError:
+        return channel
+
+
 def clip_and_scale_channel(channel: np.ndarray, lower_pct: float = 1.0, upper_pct: float = 99.0) -> np.ndarray:
     channel = channel.astype(np.float32, copy=False)
+    
+    # AFM-specific physical corrections
+    channel = flatten_row_background(channel)
+    channel = fit_plane(channel)
+
     low = float(np.percentile(channel, lower_pct))
     high = float(np.percentile(channel, upper_pct))
     if np.isclose(low, high):

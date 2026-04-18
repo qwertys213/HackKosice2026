@@ -55,6 +55,7 @@ DEFAULT_FAMILY_ORDER: Final[tuple[str, ...]] = (
     "swin_small_whole",
     "convnext_tiny_patch_mil",
     "vit_small_patch_mil",
+    "channel_aware_convnext_tiny",
     "lightgbm_texture",
     "catboost_metadata",
 )
@@ -63,6 +64,7 @@ WHOLE_IMAGE_FAMILIES: Final[set[str]] = {
     "convnext_small_whole",
     "efficientnetv2_s_whole",
     "swin_small_whole",
+    "channel_aware_convnext_tiny",
 }
 
 PATCH_IMAGE_FAMILIES: Final[set[str]] = {

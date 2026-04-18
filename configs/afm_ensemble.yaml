@@ -11,15 +11,15 @@ data:
     - zsensor
     - amplitudeerror
     - height
-  optional_channels:
     - phase
+  optional_channels:
     - height_2
 
 splits:
   num_splits: 10
   validation_group_quotas:
-    Diabetes: 1
-    PGOV_Glaukom: 1
+    Diabetes: 2
+    PGOV_Glaukom: 2
     SklerózaMultiplex: 2
     SucheOko: 1
     ZdraviLudia: 4
@@ -27,8 +27,8 @@ splits:
 stacker_splits:
   num_splits: 10
   validation_group_quotas:
-    Diabetes: 1
-    PGOV_Glaukom: 1
+    Diabetes: 2
+    PGOV_Glaukom: 2
     SklerózaMultiplex: 2
     SucheOko: 1
     ZdraviLudia: 4
@@ -44,8 +44,8 @@ preprocessing:
 training:
   device: null
   num_workers: 0
-  max_epochs: 15
-  patience: 4
+  max_epochs: 25
+  patience: 6
   batch_size: 8
   patch_batch_size: 2
   multiscale_batch_size: 1
@@ -57,6 +57,33 @@ training:
   min_batch_size: 1
   max_gradient_accumulation: 16
   fallback_tabular_gpu_to_cpu: true
+  focal_gamma: 2.5
+  ema_decay: 0.9995
+
+augmentations:
+  train_repeats: 6
+  horizontal_flip: 0.5
+  vertical_flip: 0.5
+  transpose: 0.5
+  rot90: 0.75
+  arbitrary_rotation_prob: 0.4
+  quadrant_crop_prob: 0.25
+  grid_shuffle_prob: 0.15
+  crop: 0.6
+  crop_scale_min: 0.65
+  crop_scale_max: 1.0
+  noise: 0.5
+  noise_std: 0.04
+  blur: 0.3
+  cutout: 0.3
+  cutout_scale: 0.25
+  channel_dropout: 0.1
+  intensity_scale: 0.25
+  intensity_shift: 0.1
+  mixup_alpha: 0.4
+  cutmix_alpha: 1.0
+  mixup_prob: 0.5
+  cutmix_prob: 0.5
 
 families:
   lightgbm_texture:
@@ -67,9 +94,17 @@ families:
   catboost_metadata:
     task_type: CPU
     devices: ""
+  convnext_small_whole:
+    model_name: convnextv2_pico.fcmae
+  efficientnetv2_s_whole:
+    model_name: efficientvit_m4.r224_in1k
+  swin_small_whole:
+    model_name: eva02_tiny_patch14_336.mim_in22k_ft_in1k
+  convnext_tiny_patch_mil:
+    model_name: convnextv2_atto.fcmae
 
 inference:
-  tta_enabled: false
+  tta_enabled: true
   tta_mode: d4
 
 stacker:
@@ -79,8 +114,15 @@ stacker:
     - swin_small_whole
     - convnext_tiny_patch_mil
     - vit_small_patch_mil
+    - channel_aware_convnext_tiny
     - lightgbm_texture
     - catboost_metadata
   max_iter: 3000
   class_weight: balanced
   c: 1.0
+  lgb_num_boost_round: 400
+  lgb_learning_rate: 0.03
+  lgb_num_leaves: 63
+  lgb_feature_fraction: 0.8
+  lgb_bagging_fraction: 0.8
+  lgb_lambda_l2: 1.0

@@ -57,6 +57,8 @@ def _load_image_model(family_name: str, checkpoint_path: Path, config: dict[str,
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     family_config = checkpoint["family_config"]
     in_chans = len(checkpoint.get("required_channels", config["data"]["required_channels"]))
+    whole_image_size = int(checkpoint.get("whole_image_size", config["preprocessing"]["whole_image_size"]))
+    patch_image_size = int(checkpoint.get("patch_image_size", config["preprocessing"]["patch_size"]))
     family_type = family_config["type"]
     if family_type == "whole_image":
         model = create_whole_image_model(
@@ -64,6 +66,7 @@ def _load_image_model(family_name: str, checkpoint_path: Path, config: dict[str,
             bool(family_config.get("pretrained", False)),
             num_classes=len(CLASS_NAME_TO_ID),
             in_chans=in_chans,
+            image_size=whole_image_size,
         )
     elif family_type == "patch_mil":
         model = AttentionMILClassifier(
@@ -71,6 +74,7 @@ def _load_image_model(family_name: str, checkpoint_path: Path, config: dict[str,
             bool(family_config.get("pretrained", False)),
             num_classes=len(CLASS_NAME_TO_ID),
             in_chans=in_chans,
+            image_size=patch_image_size,
             attention_hidden_dim=int(family_config.get("attention_hidden_dim", 256)),
         )
     elif family_type == "multiscale_mil":
@@ -80,6 +84,8 @@ def _load_image_model(family_name: str, checkpoint_path: Path, config: dict[str,
             bool(family_config.get("pretrained", False)),
             num_classes=len(CLASS_NAME_TO_ID),
             in_chans=in_chans,
+            whole_image_size=whole_image_size,
+            patch_image_size=patch_image_size,
             attention_hidden_dim=int(family_config.get("attention_hidden_dim", 256)),
             fusion_hidden_dim=int(family_config.get("fusion_hidden_dim", 256)),
         )
@@ -335,13 +341,111 @@ def _build_stacker_matrix_from_family_predictions(
     feature_names: list[str],
 ) -> np.ndarray:
     columns: dict[str, np.ndarray] = {}
+    requested = set(feature_names)
+
     for family_name, probabilities in family_predictions.items():
-        for class_id in range(probabilities.shape[1]):
-            columns[f"{family_name}__prob_{class_id}"] = probabilities[:, class_id]
-        columns[f"{family_name}__entropy"] = entropy_from_probs(probabilities)
-        columns[f"{family_name}__margin"] = margin_from_probs(probabilities)
+        num_classes = probabilities.shape[1]
+        for class_id in range(num_classes):
+            feature_name = f"{family_name}__prob_{class_id}"
+            if feature_name in requested:
+                columns[feature_name] = probabilities[:, class_id]
+        entropy_name = f"{family_name}__entropy"
+        if entropy_name in requested:
+            columns[entropy_name] = entropy_from_probs(probabilities)
+        margin_name = f"{family_name}__margin"
+        if margin_name in requested:
+            columns[margin_name] = margin_from_probs(probabilities)
+        top_class_name = f"{family_name}__top_class"
+        if top_class_name in requested:
+            columns[top_class_name] = probabilities.argmax(axis=1).astype(np.float32)
+        max_prob_name = f"{family_name}__max_prob"
+        if max_prob_name in requested:
+            columns[max_prob_name] = probabilities.max(axis=1)
+
+    disagree_features = [name for name in feature_names if name.startswith("disagree__")]
+    for feature_name in disagree_features:
+        _, family_a, family_b = feature_name.split("__", maxsplit=2)
+        if family_a not in family_predictions or family_b not in family_predictions:
+            raise KeyError(f"Missing family prediction(s) required for {feature_name}")
+        p = np.clip(family_predictions[family_a], 1e-9, 1.0)
+        q = np.clip(family_predictions[family_b], 1e-9, 1.0)
+        m = 0.5 * (p + q)
+        columns[feature_name] = (
+            0.5 * np.sum(p * np.log(p / m), axis=1) + 0.5 * np.sum(q * np.log(q / m), axis=1)
+        ).astype(np.float32)
+
+    consensus_features = [name for name in feature_names if name.startswith("consensus__")]
+    if consensus_features:
+        consensus = np.mean([family_predictions[name] for name in family_predictions], axis=0)
+        for class_id in range(consensus.shape[1]):
+            feature_name = f"consensus__prob_{class_id}"
+            if feature_name in requested:
+                columns[feature_name] = consensus[:, class_id]
+        if "consensus__entropy" in requested:
+            columns["consensus__entropy"] = entropy_from_probs(consensus)
+        if "consensus__margin" in requested:
+            columns["consensus__margin"] = margin_from_probs(consensus)
+
+    missing = [name for name in feature_names if name not in columns]
+    if missing:
+        raise KeyError(f"Missing stacker feature(s): {missing}")
     matrix = np.column_stack([columns[name] for name in feature_names]).astype(np.float32, copy=False)
     return matrix
+
+
+def load_stacker_artifact(config: dict[str, Any]) -> dict[str, Any]:
+    stacker_root = Path(config["data"]["models_root"]) / "stacker"
+    feature_schema_path = stacker_root / "feature_schema.json"
+    feature_schema = load_json(feature_schema_path) if feature_schema_path.exists() else {}
+
+    lgb_path = stacker_root / "stacker_final.lgb"
+    if lgb_path.exists():
+        return {
+            "type": "lightgbm",
+            "model": lgb.Booster(model_file=str(lgb_path)),
+            "feature_names": list(feature_schema.get("selected_feature_names", feature_schema.get("feature_names", []))),
+            "families": list(feature_schema.get("families", config["stacker"]["families"])),
+            "path": str(lgb_path),
+        }
+
+    legacy_path = stacker_root / "stacker_final.pkl"
+    if legacy_path.exists():
+        with legacy_path.open("rb") as handle:
+            payload = pickle.load(handle)
+        return {
+            "type": "legacy_pickle",
+            "model": payload["model"],
+            "scaler": payload["scaler"],
+            "feature_names": list(payload["feature_names"]),
+            "families": list(feature_schema.get("families", config["stacker"]["families"])),
+            "path": str(legacy_path),
+        }
+
+    raise FileNotFoundError(f"No stacker artifact found under {stacker_root}")
+
+
+def predict_stacker_probabilities(
+    config: dict[str, Any],
+    family_predictions: dict[str, np.ndarray],
+    feature_names: list[str] | None = None,
+) -> np.ndarray:
+    stacker_payload = load_stacker_artifact(config)
+    resolved_feature_names = feature_names or stacker_payload["feature_names"]
+    if not resolved_feature_names:
+        raise ValueError("Stacker feature schema is empty")
+    matrix = _build_stacker_matrix_from_family_predictions(family_predictions, resolved_feature_names)
+    if stacker_payload["type"] == "lightgbm":
+        return np.asarray(
+            stacker_payload["model"].predict(
+                matrix,
+                num_iteration=stacker_payload["model"].best_iteration or -1,
+            )
+        )
+    return np.asarray(
+        stacker_payload["model"].predict_proba(
+            stacker_payload["scaler"].transform(matrix)
+        )
+    )
 
 
 def predict_ensemble(
@@ -367,7 +471,8 @@ def predict_ensemble(
         manifest = load_manifest(config)
         output_root = ensure_dir(Path(config["data"]["predictions_root"]))
 
-    family_names = family_names or list(config["stacker"]["families"])
+    stacker_payload = load_stacker_artifact(config)
+    family_names = family_names or list(stacker_payload["families"])
     progress_print(f"[predict] using {len(family_names)} family/families for {len(manifest)} sample(s)")
     family_predictions = predict_families(config, manifest, family_names)
 
@@ -377,15 +482,12 @@ def predict_ensemble(
             family_output[f"prob_{class_id}"] = probabilities[:, class_id]
         family_output.to_csv(output_root / f"{family_name}_inference.csv", index=False)
 
-    stacker_root = Path(config["data"]["models_root"]) / "stacker"
-    with (stacker_root / "stacker_final.pkl").open("rb") as handle:
-        stacker_payload = pickle.load(handle)
-    stacker = stacker_payload["model"]
-    scaler = stacker_payload["scaler"]
-    feature_names = stacker_payload["feature_names"]
     progress_print("[predict] running stacker inference")
-    matrix = _build_stacker_matrix_from_family_predictions(family_predictions, feature_names)
-    probabilities = stacker.predict_proba(scaler.transform(matrix))
+    probabilities = predict_stacker_probabilities(
+        config,
+        family_predictions,
+        feature_names=stacker_payload["feature_names"],
+    )
 
     predictions = manifest.copy()
     for class_id in range(probabilities.shape[1]):

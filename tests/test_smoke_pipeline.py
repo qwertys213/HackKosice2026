@@ -14,6 +14,7 @@ from afm_ensemble.reporting import compare_experiments
 from afm_ensemble.runtime import ensure_runtime_context
 from afm_ensemble.splits import build_group_holdout_splits, load_splits
 from afm_ensemble.training import generate_oof_predictions, train_base_family, train_stacker
+from afm_ensemble.utils import load_json
 
 
 def test_train_pipeline_generates_reports_and_artifacts(smoke_dataset):
@@ -46,6 +47,10 @@ def test_stacker_eval_uses_separate_group_holdouts(smoke_dataset):
     generate_oof_predictions(config, config["stacker"]["families"])
     metrics = train_stacker(config, config["stacker"]["families"])
     assert "macro_f1" in metrics
+    feature_schema = load_json(Path(config["data"]["models_root"]) / "stacker" / "feature_schema.json")
+    assert feature_schema["families"] == config["stacker"]["families"]
+    assert len(feature_schema["selected_feature_names"]) < len(feature_schema["all_feature_names"])
+    assert set(feature_schema["selected_feature_names"]).issubset(set(feature_schema["all_feature_names"]))
 
     stacker_splits = {split["split_id"]: split for split in load_splits(config, split_kind="stacker")}
     for split_id, split in stacker_splits.items():

@@ -22,18 +22,34 @@ def _target_from_row(row: dict[str, Any]) -> int:
     return int(value) if value not in {"", None} else -1
 
 
-class AFMWholeScanDataset(Dataset):
+class _BaseAFMDataset(Dataset):
     def __init__(self, frame: pd.DataFrame, config: dict[str, Any], training: bool = False):
         self.frame = frame.reset_index(drop=True)
         self.config = config
         self.training = training
         self.augmenter = MicroscopyAugmenter(config["augmentations"]) if training else None
+        repeat_factor = int(config["augmentations"].get("train_repeats", 1)) if training else 1
+        self.repeat_factor = max(1, repeat_factor)
 
     def __len__(self) -> int:
-        return int(len(self.frame))
+        return int(len(self.frame) * self.repeat_factor)
+
+    def _row_for_index(self, index: int) -> dict[str, Any]:
+        base_index = index % len(self.frame)
+        return self.frame.iloc[base_index].to_dict()
+
+    def expand_sample_weights(self, weights: np.ndarray) -> np.ndarray:
+        if self.repeat_factor <= 1:
+            return weights.astype(np.float32, copy=False)
+        return np.tile(weights, self.repeat_factor).astype(np.float32, copy=False)
+
+
+class AFMWholeScanDataset(_BaseAFMDataset):
+    def __init__(self, frame: pd.DataFrame, config: dict[str, Any], training: bool = False):
+        super().__init__(frame, config, training=training)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        row = self.frame.iloc[index].to_dict()
+        row = self._row_for_index(index)
         image = build_whole_input(row, self.config)
         if self.augmenter is not None:
             image = self.augmenter(image)
@@ -45,18 +61,12 @@ class AFMWholeScanDataset(Dataset):
         }
 
 
-class AFMPatchBagDataset(Dataset):
+class AFMPatchBagDataset(_BaseAFMDataset):
     def __init__(self, frame: pd.DataFrame, config: dict[str, Any], training: bool = False):
-        self.frame = frame.reset_index(drop=True)
-        self.config = config
-        self.training = training
-        self.augmenter = MicroscopyAugmenter(config["augmentations"]) if training else None
-
-    def __len__(self) -> int:
-        return int(len(self.frame))
+        super().__init__(frame, config, training=training)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        row = self.frame.iloc[index].to_dict()
+        row = self._row_for_index(index)
         if self.augmenter is None:
             bag = build_patch_input(row, self.config)
         else:
@@ -75,18 +85,12 @@ class AFMPatchBagDataset(Dataset):
         }
 
 
-class AFMMultiScaleDataset(Dataset):
+class AFMMultiScaleDataset(_BaseAFMDataset):
     def __init__(self, frame: pd.DataFrame, config: dict[str, Any], training: bool = False):
-        self.frame = frame.reset_index(drop=True)
-        self.config = config
-        self.training = training
-        self.augmenter = MicroscopyAugmenter(config["augmentations"]) if training else None
-
-    def __len__(self) -> int:
-        return int(len(self.frame))
+        super().__init__(frame, config, training=training)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        row = self.frame.iloc[index].to_dict()
+        row = self._row_for_index(index)
         whole_image, patch_bag = build_multiscale_inputs(row, self.config)
         if self.augmenter is not None:
             whole_image = self.augmenter(whole_image)
@@ -104,4 +108,3 @@ class AFMMultiScaleDataset(Dataset):
             "sample_id": row["sample_id"],
             "group_key": row["group_key"],
         }
-

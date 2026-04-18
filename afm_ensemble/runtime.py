@@ -113,6 +113,7 @@ def _resolve_experiment_paths(config: dict[str, Any], experiment_name: str) -> d
         "experiment_root": str(experiment_root),
         "shared_cache_root": str(shared_cache_root),
         "global_reports_root": str(global_reports_root),
+        "pseudo_labels_root": str(experiment_root / "pseudo_labels"),
         "manifest_path": str(experiment_root / "manifest.csv"),
         "manifest_stats_path": str(experiment_root / "manifest.stats.json"),
         "manifest_drop_audit_path": str(experiment_root / "manifest_drop_audit.json"),
@@ -177,6 +178,7 @@ def ensure_runtime_context(
                 if key
                 not in {
                     "experiment_root",
+                    "pseudo_labels_root",
                     "manifest_path",
                     "manifest_stats_path",
                     "manifest_drop_audit_path",
@@ -236,6 +238,7 @@ def initialize_experiment(config: dict[str, Any]) -> None:
     ensure_dir(Path(config["data"]["features_root"]))
     ensure_dir(Path(config["data"]["reports_root"]))
     ensure_dir(Path(config["data"]["inference_root"]))
+    ensure_dir(Path(config["data"]["pseudo_labels_root"]))
     ensure_dir(Path(config["data"]["shared_cache_root"]))
     ensure_dir(Path(config["data"]["global_reports_root"]))
 
@@ -315,4 +318,3 @@ def update_artifact_index(config: dict[str, Any]) -> None:
             "files": files,
         },
     )
-
