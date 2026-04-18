@@ -1,5 +1,8 @@
 TRAIN_SET/
 TRAIN_SET_AI/
+artifacts/
+catboost_info/
+.pytest_cache/
 
 # Python
 __pycache__/

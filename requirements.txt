@@ -1,0 +1,12 @@
+pyyaml
+pandas
+numpy
+scikit-learn
+lightgbm
+catboost
+torch
+torchvision
+timm
+tifffile
+pillow
+pytest

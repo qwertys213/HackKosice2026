@@ -1,0 +1,101 @@
+seed: 20260418
+
+data:
+  dataset_root: TRAIN_SET_AI
+  artifact_root: artifacts/afm_ensemble
+  manifest_path: artifacts/afm_ensemble/manifest.csv
+  splits_path: artifacts/afm_ensemble/splits.json
+  predictions_root: artifacts/afm_ensemble/predictions
+  models_root: artifacts/afm_ensemble/models
+  features_root: artifacts/afm_ensemble/features
+
+splits:
+  num_splits: 10
+  validation_group_quotas:
+    Diabetes: 1
+    PGOV_Glaukom: 1
+    "SklerózaMultiplex": 2
+    SucheOko: 1
+    ZdraviLudia: 4
+
+preprocessing:
+  whole_image_size: 384
+  patch_canvas_size: 1024
+  patch_grid: 4
+  patch_size: 256
+  clip_percentiles: [1.0, 99.0]
+  texture_size: 512
+
+training:
+  device: null
+  num_workers: 0
+  max_epochs: 15
+  patience: 4
+  batch_size: 8
+  patch_batch_size: 2
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  label_smoothing: 0.05
+  mixed_precision: true
+
+augmentations:
+  horizontal_flip: 0.5
+  vertical_flip: 0.5
+  transpose: 0.25
+  rot90: 0.5
+  noise: 0.3
+  noise_std: 0.02
+  blur: 0.15
+  intensity_scale: 0.15
+  intensity_shift: 0.05
+
+families:
+  convnext_small_whole:
+    type: whole_image
+    model_name: convnext_small
+    pretrained: true
+  efficientnetv2_s_whole:
+    type: whole_image
+    model_name: tf_efficientnetv2_s
+    pretrained: true
+  swin_small_whole:
+    type: whole_image
+    model_name: swin_small_patch4_window7_224
+    pretrained: true
+  convnext_tiny_patch_mil:
+    type: patch_mil
+    model_name: convnext_tiny
+    pretrained: true
+    attention_hidden_dim: 256
+  vit_small_patch_mil:
+    type: patch_mil
+    model_name: vit_small_patch16_224
+    pretrained: true
+    attention_hidden_dim: 256
+  lightgbm_texture:
+    type: lightgbm_texture
+    num_boost_round: 200
+    learning_rate: 0.05
+    num_leaves: 31
+    feature_fraction: 0.85
+    bagging_fraction: 0.85
+    bagging_freq: 1
+    lambda_l2: 1.0
+  catboost_metadata:
+    type: catboost_metadata
+    iterations: 250
+    learning_rate: 0.05
+    depth: 6
+    l2_leaf_reg: 3.0
+
+stacker:
+  families:
+    - convnext_small_whole
+    - efficientnetv2_s_whole
+    - swin_small_whole
+    - convnext_tiny_patch_mil
+    - vit_small_patch_mil
+    - lightgbm_texture
+    - catboost_metadata
+  max_iter: 3000
+  class_weight: balanced
