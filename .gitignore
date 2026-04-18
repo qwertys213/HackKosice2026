@@ -1,0 +1,6 @@
+TRAIN_SET/
+TRAIN_SET_AI/
+
+# Python
+__pycache__/
+*.pyc
