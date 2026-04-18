@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image
 import tifffile
 
+from .cache import array_cache_path, cache_enabled, load_cached_array, sample_cache_key, save_cached_array
 from .constants import REQUIRED_CHANNEL_KEYS
 
 
@@ -17,15 +18,33 @@ def load_tiff(path: str) -> np.ndarray:
     return np.asarray(array)
 
 
-def load_required_stack(row: dict | object, channel_keys: Iterable[str] = REQUIRED_CHANNEL_KEYS) -> np.ndarray:
+def resolve_channel_keys(
+    config: dict | None = None,
+    channel_keys: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    if channel_keys is not None:
+        return tuple(channel_keys)
+    if config is not None:
+        return tuple(config["data"]["required_channels"])
+    return REQUIRED_CHANNEL_KEYS
+
+
+def load_required_stack(
+    row: dict | object,
+    config: dict | None = None,
+    channel_keys: Iterable[str] | None = None,
+) -> np.ndarray:
+    resolved_keys = resolve_channel_keys(config, channel_keys)
     arrays: list[np.ndarray] = []
-    for key in channel_keys:
-        path_value = row[f"{key}_path"] if isinstance(row, dict) else getattr(row, f"{key}_path")
+    for key in resolved_keys:
+        path_key = "height2_path" if key == "height_2" else f"{key}_path"
+        path_value = row[path_key] if isinstance(row, dict) else getattr(row, path_key)
         array = load_tiff(str(path_value)).astype(np.int16, copy=False)
         arrays.append(array)
     first_shape = arrays[0].shape
+    sample_id = row["sample_id"] if isinstance(row, dict) else getattr(row, "sample_id")
     if any(array.shape != first_shape for array in arrays[1:]):
-        raise ValueError(f"Channel shapes do not match for sample {row['sample_id']}")
+        raise ValueError(f"Channel shapes do not match for sample {sample_id}")
     return np.stack(arrays, axis=0)
 
 
@@ -97,21 +116,74 @@ def split_into_patch_bag(canvas: np.ndarray, grid_size: int = 4, patch_size: int
     return np.stack(patches, axis=0).astype(np.float32, copy=False)
 
 
-def build_whole_input(row: dict | object, config: dict) -> np.ndarray:
-    stack = load_required_stack(row)
-    size = int(config["preprocessing"]["whole_image_size"])
+def _cached_square_stack(row: dict | object, config: dict) -> np.ndarray:
     clip_percentiles = config["preprocessing"]["clip_percentiles"]
-    return preprocess_stack(stack, size, clip_percentiles[0], clip_percentiles[1])
+    raw_stack = load_required_stack(row, config=config)
+    normalized = normalize_stack(
+        raw_stack,
+        lower_pct=clip_percentiles[0],
+        upper_pct=clip_percentiles[1],
+    )
+    squared = reflect_pad_to_square(normalized)
+    squared = np.nan_to_num(squared, nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(squared, 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def build_square_input(row: dict | object, config: dict) -> np.ndarray:
+    if not cache_enabled(config) or not config["preprocessing"].get("cache_square_arrays", True):
+        return _cached_square_stack(row, config)
+    sample_key = sample_cache_key(row)
+    path = array_cache_path(config, sample_key, "square")
+    cached = load_cached_array(path, "square")
+    if cached is not None:
+        return cached.astype(np.float32, copy=False)
+    return save_cached_array(path, _cached_square_stack(row, config), "square")
+
+
+def _build_resized_from_square(row: dict | object, config: dict, size: int, kind: str) -> np.ndarray:
+    square = build_square_input(row, config)
+    resized = resize_stack(square, size)
+    resized = np.nan_to_num(resized, nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(resized, 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def build_whole_input(row: dict | object, config: dict) -> np.ndarray:
+    size = int(config["preprocessing"]["whole_image_size"])
+    if not cache_enabled(config) or not config["preprocessing"].get("cache_resized_arrays", True):
+        return _build_resized_from_square(row, config, size, "whole")
+    sample_key = sample_cache_key(row)
+    path = array_cache_path(config, sample_key, "whole", size=size)
+    cached = load_cached_array(path, "whole")
+    if cached is not None:
+        return cached.astype(np.float32, copy=False)
+    return save_cached_array(path, _build_resized_from_square(row, config, size, "whole"), "whole")
+
+
+def build_patch_canvas(row: dict | object, config: dict) -> np.ndarray:
+    canvas_size = int(config["preprocessing"]["patch_canvas_size"])
+    if not cache_enabled(config) or not config["preprocessing"].get("cache_resized_arrays", True):
+        return _build_resized_from_square(row, config, canvas_size, "canvas")
+    sample_key = sample_cache_key(row)
+    path = array_cache_path(config, sample_key, "canvas", size=canvas_size)
+    cached = load_cached_array(path, "canvas")
+    if cached is not None:
+        return cached.astype(np.float32, copy=False)
+    return save_cached_array(
+        path,
+        _build_resized_from_square(row, config, canvas_size, "canvas"),
+        "canvas",
+    )
 
 
 def build_patch_input(row: dict | object, config: dict) -> np.ndarray:
-    stack = load_required_stack(row)
-    canvas_size = int(config["preprocessing"]["patch_canvas_size"])
-    clip_percentiles = config["preprocessing"]["clip_percentiles"]
-    canvas = preprocess_stack(stack, canvas_size, clip_percentiles[0], clip_percentiles[1])
+    canvas = build_patch_canvas(row, config)
     grid = int(config["preprocessing"]["patch_grid"])
     patch_size = int(config["preprocessing"]["patch_size"])
     return split_into_patch_bag(canvas, grid_size=grid, patch_size=patch_size)
+
+
+def build_multiscale_inputs(row: dict | object, config: dict) -> tuple[np.ndarray, np.ndarray]:
+    return build_whole_input(row, config), build_patch_input(row, config)
 
 
 def summarize_channel(channel: np.ndarray) -> dict[str, float]:

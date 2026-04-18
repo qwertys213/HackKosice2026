@@ -1,0 +1,6 @@
+data:
+  required_channels:
+    - zsensor
+    - amplitudeerror
+    - height
+

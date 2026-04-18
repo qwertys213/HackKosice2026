@@ -1,0 +1,10 @@
+stacker:
+  families:
+    - convnext_small_whole
+    - efficientnetv2_s_whole
+    - swin_small_whole
+    - convnext_tiny_multiscale_mil
+    - vit_small_multiscale_mil
+    - lightgbm_texture
+    - catboost_metadata
+

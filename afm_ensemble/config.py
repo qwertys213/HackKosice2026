@@ -11,18 +11,28 @@ from .constants import DEFAULT_FAMILY_ORDER
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "seed": 20260418,
+    "profiles": {
+        "default_profile": "baseline_3ch",
+        "profiles_root": "configs/profiles",
+    },
     "data": {
         "dataset_root": "TRAIN_SET_AI",
         "artifact_root": "artifacts/afm_ensemble",
-        "manifest_path": "artifacts/afm_ensemble/manifest.csv",
-        "splits_path": "artifacts/afm_ensemble/splits.json",
-        "predictions_root": "artifacts/afm_ensemble/predictions",
-        "models_root": "artifacts/afm_ensemble/models",
-        "features_root": "artifacts/afm_ensemble/features",
         "required_channels": ["zsensor", "amplitudeerror", "height"],
         "optional_channels": ["phase", "height_2"],
+        "allow_unlabeled_inference": True,
     },
     "splits": {
+        "num_splits": 10,
+        "validation_group_quotas": {
+            "Diabetes": 1,
+            "PGOV_Glaukom": 1,
+            "SklerózaMultiplex": 2,
+            "SucheOko": 1,
+            "ZdraviLudia": 4,
+        },
+    },
+    "stacker_splits": {
         "num_splits": 10,
         "validation_group_quotas": {
             "Diabetes": 1,
@@ -39,6 +49,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "patch_size": 256,
         "clip_percentiles": [1.0, 99.0],
         "texture_size": 512,
+        "cache_square_arrays": True,
+        "cache_resized_arrays": True,
     },
     "training": {
         "device": None,
@@ -47,10 +59,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "patience": 4,
         "batch_size": 8,
         "patch_batch_size": 2,
+        "multiscale_batch_size": 1,
         "learning_rate": 1e-4,
         "weight_decay": 1e-4,
         "label_smoothing": 0.05,
         "mixed_precision": True,
+        "auto_backoff": True,
+        "min_batch_size": 1,
+        "max_gradient_accumulation": 16,
     },
     "augmentations": {
         "horizontal_flip": 0.5,
@@ -62,6 +78,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "blur": 0.15,
         "intensity_scale": 0.15,
         "intensity_shift": 0.05,
+    },
+    "inference": {
+        "tta_enabled": False,
+        "tta_mode": "d4",
+    },
+    "caching": {
+        "enabled": True,
+    },
+    "reporting": {
+        "write_markdown": True,
+        "comparison_name": "comparison.csv",
     },
     "families": {
         "convnext_small_whole": {
@@ -91,6 +118,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "pretrained": True,
             "attention_hidden_dim": 256,
         },
+        "convnext_tiny_multiscale_mil": {
+            "type": "multiscale_mil",
+            "whole_model_name": "convnext_tiny",
+            "patch_model_name": "convnext_tiny",
+            "pretrained": True,
+            "attention_hidden_dim": 256,
+            "fusion_hidden_dim": 256,
+        },
+        "vit_small_multiscale_mil": {
+            "type": "multiscale_mil",
+            "whole_model_name": "vit_small_patch16_224",
+            "patch_model_name": "vit_small_patch16_224",
+            "pretrained": True,
+            "attention_hidden_dim": 256,
+            "fusion_hidden_dim": 256,
+        },
         "lightgbm_texture": {
             "type": "lightgbm_texture",
             "num_boost_round": 200,
@@ -108,11 +151,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "depth": 6,
             "l2_leaf_reg": 3.0,
         },
+        "linear_texture": {
+            "type": "linear_texture",
+            "c": 1.0,
+        },
+        "linear_metadata": {
+            "type": "linear_metadata",
+            "c": 1.0,
+        },
     },
     "stacker": {
         "families": list(DEFAULT_FAMILY_ORDER),
         "max_iter": 3000,
         "class_weight": "balanced",
+        "c": 1.0,
     },
 }
 
@@ -127,21 +179,39 @@ def merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def load_config(config_path: str | Path | None) -> dict[str, Any]:
-    config = deepcopy(DEFAULT_CONFIG)
-    if config_path:
-        path = Path(config_path)
-        if path.exists():
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            config = merge_dicts(config, loaded)
-    return resolve_paths(config, Path.cwd())
+def load_yaml_config(path: str | Path | None) -> dict[str, Any]:
+    if not path:
+        return {}
+    config_path = Path(path)
+    if not config_path.exists():
+        return {}
+    return yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+
+
+def _resolve_mapping_paths(mapping: dict[str, Any], cwd: Path) -> dict[str, Any]:
+    resolved: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if isinstance(value, dict):
+            resolved[key] = _resolve_mapping_paths(value, cwd)
+        elif isinstance(value, list):
+            resolved[key] = [
+                str((cwd / item).resolve()) if isinstance(item, str) and (key.endswith("_path") or key.endswith("_root")) else item
+                for item in value
+            ]
+        elif isinstance(value, str) and (key.endswith("_root") or key.endswith("_path")):
+            resolved[key] = str((cwd / value).resolve())
+        else:
+            resolved[key] = value
+    return resolved
 
 
 def resolve_paths(config: dict[str, Any], cwd: Path) -> dict[str, Any]:
-    resolved = deepcopy(config)
-    for section in ("data",):
-        for key, value in resolved.get(section, {}).items():
-            if key.endswith("_root") or key.endswith("_path"):
-                resolved[section][key] = str((cwd / value).resolve())
-    return resolved
+    return _resolve_mapping_paths(deepcopy(config), cwd)
+
+
+def load_config(config_path: str | Path | None) -> dict[str, Any]:
+    config = deepcopy(DEFAULT_CONFIG)
+    if config_path:
+        config = merge_dicts(config, load_yaml_config(config_path))
+    return resolve_paths(config, Path.cwd())
 

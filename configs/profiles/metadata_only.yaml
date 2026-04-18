@@ -1,0 +1,5 @@
+stacker:
+  families:
+    - catboost_metadata
+    - linear_metadata
+

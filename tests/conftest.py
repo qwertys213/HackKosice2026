@@ -9,6 +9,16 @@ import pytest
 import tifffile
 
 from afm_ensemble.config import DEFAULT_CONFIG, merge_dicts
+from afm_ensemble.runtime import ensure_runtime_context
+
+
+CLASS_NAMES = [
+    "Diabetes",
+    "PGOV_Glaukom",
+    "Skler\u00f3zaMultiplex",
+    "SucheOko",
+    "ZdraviLudia",
+]
 
 
 def _write_scan_sample(
@@ -104,22 +114,31 @@ def _write_scan_sample(
     (sample_dir / f"{sample_id}__header.txt").write_text("\\*Synthetic header\n", encoding="utf-8")
 
 
-def _make_config(tmp_path: Path, dataset_root: Path, overrides: dict | None = None) -> dict:
+def _make_config(
+    tmp_path: Path,
+    dataset_root: Path,
+    overrides: dict | None = None,
+    experiment: str = "default",
+    profile: str = "baseline_3ch",
+) -> dict:
     base = deepcopy(DEFAULT_CONFIG)
     override = {
+        "profiles": {
+            "profiles_root": str((Path.cwd() / "configs" / "profiles").resolve()),
+            "default_profile": profile,
+        },
         "data": {
-            "dataset_root": str(dataset_root),
-            "artifact_root": str(tmp_path / "artifacts"),
-            "manifest_path": str(tmp_path / "artifacts" / "manifest.csv"),
-            "splits_path": str(tmp_path / "artifacts" / "splits.json"),
-            "predictions_root": str(tmp_path / "artifacts" / "predictions"),
-            "models_root": str(tmp_path / "artifacts" / "models"),
-            "features_root": str(tmp_path / "artifacts" / "features"),
-        }
+            "dataset_root": str(dataset_root.resolve()),
+            "artifact_root": str((tmp_path / "artifacts").resolve()),
+        },
     }
     if overrides:
         override = merge_dicts(override, overrides)
-    return merge_dicts(base, override)
+    return ensure_runtime_context(
+        merge_dicts(base, override),
+        experiment=experiment,
+        profile=profile,
+    )
 
 
 @pytest.fixture()
@@ -128,7 +147,7 @@ def plan_dataset(tmp_path: Path) -> tuple[Path, dict]:
     group_layout = {
         "Diabetes": 4,
         "PGOV_Glaukom": 5,
-        "SklerózaMultiplex": 6,
+        "Skler\u00f3zaMultiplex": 6,
         "SucheOko": 2,
         "ZdraviLudia": 5,
     }
@@ -151,14 +170,7 @@ def plan_dataset(tmp_path: Path) -> tuple[Path, dict]:
 @pytest.fixture()
 def smoke_dataset(tmp_path: Path) -> tuple[Path, dict]:
     dataset_root = tmp_path / "TRAIN_SET_AI"
-    class_names = [
-        "Diabetes",
-        "PGOV_Glaukom",
-        "SklerózaMultiplex",
-        "SucheOko",
-        "ZdraviLudia",
-    ]
-    for class_index, class_name in enumerate(class_names):
+    for class_index, class_name in enumerate(CLASS_NAMES):
         for group_index in range(2):
             group_name = f"{class_name[:2]}S{group_index:02d}"
             for scan_index in range(2):
@@ -169,6 +181,7 @@ def smoke_dataset(tmp_path: Path) -> tuple[Path, dict]:
                     sample_id,
                     class_index,
                     include_phase=True,
+                    include_height_2=(class_name == "Diabetes" and group_index == 0),
                 )
     config = _make_config(
         tmp_path,
@@ -179,17 +192,27 @@ def smoke_dataset(tmp_path: Path) -> tuple[Path, dict]:
                 "validation_group_quotas": {
                     "Diabetes": 1,
                     "PGOV_Glaukom": 1,
-                    "SklerózaMultiplex": 1,
+                    "Skler\u00f3zaMultiplex": 1,
+                    "SucheOko": 1,
+                    "ZdraviLudia": 1,
+                },
+            },
+            "stacker_splits": {
+                "num_splits": 2,
+                "validation_group_quotas": {
+                    "Diabetes": 1,
+                    "PGOV_Glaukom": 1,
+                    "Skler\u00f3zaMultiplex": 1,
                     "SucheOko": 1,
                     "ZdraviLudia": 1,
                 },
             },
             "preprocessing": {
-                "whole_image_size": 128,
-                "patch_canvas_size": 256,
+                "whole_image_size": 64,
+                "patch_canvas_size": 128,
                 "patch_grid": 4,
-                "patch_size": 64,
-                "texture_size": 128,
+                "patch_size": 32,
+                "texture_size": 64,
             },
             "training": {
                 "device": "cpu",
@@ -197,8 +220,10 @@ def smoke_dataset(tmp_path: Path) -> tuple[Path, dict]:
                 "patience": 1,
                 "batch_size": 2,
                 "patch_batch_size": 1,
+                "multiscale_batch_size": 1,
                 "num_workers": 0,
                 "mixed_precision": False,
+                "auto_backoff": True,
             },
             "families": {
                 "convnext_small_whole": {"model_name": "resnet18", "pretrained": False},
@@ -206,9 +231,23 @@ def smoke_dataset(tmp_path: Path) -> tuple[Path, dict]:
                 "swin_small_whole": {"model_name": "resnet18", "pretrained": False},
                 "convnext_tiny_patch_mil": {"model_name": "resnet18", "pretrained": False},
                 "vit_small_patch_mil": {"model_name": "resnet18", "pretrained": False},
+                "convnext_tiny_multiscale_mil": {
+                    "whole_model_name": "resnet18",
+                    "patch_model_name": "resnet18",
+                    "pretrained": False,
+                },
+                "vit_small_multiscale_mil": {
+                    "whole_model_name": "resnet18",
+                    "patch_model_name": "resnet18",
+                    "pretrained": False,
+                },
                 "lightgbm_texture": {"num_boost_round": 10},
                 "catboost_metadata": {"iterations": 20},
+            },
+            "stacker": {
+                "max_iter": 200,
             },
         },
     )
     return dataset_root, config
+

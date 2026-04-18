@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -68,9 +69,9 @@ def nll_from_logits(logits: np.ndarray, targets: np.ndarray) -> float:
     return float(-np.log(np.clip(selected, 1e-12, 1.0)).mean())
 
 
-def stable_order_key(value: str, seed: int) -> tuple[int, str]:
-    mixed = abs(hash((value, seed))) % (10**12)
-    return mixed, value
+def stable_order_key(value: str, seed: int) -> tuple[str, str]:
+    token = hashlib.sha256(f"{seed}::{value}".encode("utf-8")).hexdigest()
+    return token, value
 
 
 def parse_float(value: str | int | float | None) -> float | None:
@@ -119,4 +120,21 @@ def choose_device(preference: str | None = None) -> str:
     except Exception:
         pass
     return "cpu"
+
+
+def slugify(value: str) -> str:
+    return "".join(char if char.isalnum() or char in {"-", "_", "."} else "_" for char in value)
+
+
+def flatten_metrics(prefix: str, metrics: dict[str, Any]) -> dict[str, Any]:
+    flat: dict[str, Any] = {}
+    for key, value in metrics.items():
+        current_key = f"{prefix}{key}" if prefix else key
+        if isinstance(value, dict):
+            flat.update(flatten_metrics(f"{current_key}.", value))
+        elif isinstance(value, list):
+            flat[current_key] = json.dumps(value, ensure_ascii=False)
+        else:
+            flat[current_key] = value
+    return flat
 

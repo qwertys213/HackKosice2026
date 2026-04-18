@@ -6,14 +6,20 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .cache import (
+    cache_enabled,
+    feature_cache_paths,
+    read_feature_cache,
+    write_feature_cache,
+)
 from .manifest import load_manifest
 from .preprocessing import (
-    build_whole_input,
     load_required_stack,
     normalize_stack,
     preprocess_stack,
     summarize_channel,
 )
+from .runtime import ensure_runtime_context
 from .utils import ensure_dir
 
 
@@ -114,9 +120,12 @@ def _fft_band_features(channel: np.ndarray, bands: int = 8) -> np.ndarray:
     return np.array(features, dtype=np.float32)
 
 
-def extract_texture_features_from_stack(stack: np.ndarray) -> dict[str, float]:
+def extract_texture_features_from_stack(
+    stack: np.ndarray,
+    channel_names: list[str],
+) -> dict[str, float]:
     features: dict[str, float] = {}
-    for channel_index, channel_name in enumerate(("zsensor", "amplitudeerror", "height")):
+    for channel_index, channel_name in enumerate(channel_names):
         channel = stack[channel_index]
         histogram, _ = np.histogram(channel, bins=16, range=(0.0, 1.0), density=True)
         for bin_index, value in enumerate(histogram.astype(np.float32)):
@@ -152,9 +161,12 @@ def extract_texture_features_from_stack(stack: np.ndarray) -> dict[str, float]:
     return features
 
 
-def extract_summary_features_from_stack(stack: np.ndarray) -> dict[str, float]:
+def extract_summary_features_from_stack(
+    stack: np.ndarray,
+    channel_names: list[str],
+) -> dict[str, float]:
     features: dict[str, float] = {}
-    for channel_index, channel_name in enumerate(("zsensor", "amplitudeerror", "height")):
+    for channel_index, channel_name in enumerate(channel_names):
         for stat_name, value in summarize_channel(stack[channel_index]).items():
             features[f"{channel_name}_summary_{stat_name}"] = value
     return features
@@ -164,13 +176,15 @@ def build_feature_tables_from_manifest(
     manifest: pd.DataFrame,
     config: dict[str, Any],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    config = ensure_runtime_context(config)
     texture_rows: list[dict[str, Any]] = []
     summary_rows: list[dict[str, Any]] = []
     texture_size = int(config["preprocessing"]["texture_size"])
     clip_percentiles = config["preprocessing"]["clip_percentiles"]
+    channel_names = list(config["data"]["required_channels"])
 
     for row in manifest.itertuples(index=False):
-        raw_stack = load_required_stack(row._asdict())
+        raw_stack = load_required_stack(row._asdict(), config=config)
         normalized = preprocess_stack(
             raw_stack,
             output_size=texture_size,
@@ -178,7 +192,7 @@ def build_feature_tables_from_manifest(
             upper_pct=clip_percentiles[1],
         )
         texture_features = {"sample_id": row.sample_id}
-        texture_features.update(extract_texture_features_from_stack(normalized))
+        texture_features.update(extract_texture_features_from_stack(normalized, channel_names))
         texture_rows.append(texture_features)
 
         summary_stack = normalize_stack(
@@ -187,34 +201,51 @@ def build_feature_tables_from_manifest(
             upper_pct=clip_percentiles[1],
         )
         summary_features = {"sample_id": row.sample_id}
-        summary_features.update(extract_summary_features_from_stack(summary_stack))
+        summary_features.update(extract_summary_features_from_stack(summary_stack, channel_names))
         summary_rows.append(summary_features)
 
-    texture_frame = (
-        pd.DataFrame(texture_rows).sort_values("sample_id").reset_index(drop=True)
-    )
-    summary_frame = (
-        pd.DataFrame(summary_rows).sort_values("sample_id").reset_index(drop=True)
-    )
+    texture_frame = pd.DataFrame(texture_rows).sort_values("sample_id").reset_index(drop=True)
+    summary_frame = pd.DataFrame(summary_rows).sort_values("sample_id").reset_index(drop=True)
     return texture_frame, summary_frame
 
 
-def build_feature_tables(config: dict[str, Any], manifest: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+def build_feature_tables(
+    config: dict[str, Any],
+    manifest: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    config = ensure_runtime_context(config)
     manifest = manifest if manifest is not None else load_manifest(config)
     features_root = ensure_dir(Path(config["data"]["features_root"]))
     texture_path = features_root / "texture_features.csv"
     summary_path = features_root / "summary_features.csv"
 
+    cache_paths = feature_cache_paths(config, manifest)
+    if cache_enabled(config):
+        cached = read_feature_cache(*cache_paths)
+        if cached is not None:
+            texture_frame, summary_frame = cached
+            texture_frame.to_csv(texture_path, index=False)
+            summary_frame.to_csv(summary_path, index=False)
+            return texture_frame, summary_frame
+
     texture_frame, summary_frame = build_feature_tables_from_manifest(manifest, config)
+    if cache_enabled(config):
+        write_feature_cache(*cache_paths, texture_frame, summary_frame)
     texture_frame.to_csv(texture_path, index=False)
     summary_frame.to_csv(summary_path, index=False)
     return texture_frame, summary_frame
 
 
-def load_feature_tables(config: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_feature_tables(
+    config: dict[str, Any],
+    manifest: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    config = ensure_runtime_context(config)
+    manifest = manifest if manifest is not None else load_manifest(config)
     features_root = Path(config["data"]["features_root"])
     texture_path = features_root / "texture_features.csv"
     summary_path = features_root / "summary_features.csv"
-    if not texture_path.exists() or not summary_path.exists():
-        return build_feature_tables(config)
-    return pd.read_csv(texture_path), pd.read_csv(summary_path)
+    if texture_path.exists() and summary_path.exists():
+        return pd.read_csv(texture_path), pd.read_csv(summary_path)
+    return build_feature_tables(config, manifest)
+

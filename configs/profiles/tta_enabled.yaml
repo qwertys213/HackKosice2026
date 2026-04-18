@@ -1,0 +1,4 @@
+inference:
+  tta_enabled: true
+  tta_mode: d4
+

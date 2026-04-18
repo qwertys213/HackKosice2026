@@ -1,0 +1,4 @@
+data:
+  required_channels:
+    - zsensor
+
