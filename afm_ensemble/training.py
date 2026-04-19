@@ -1493,6 +1493,10 @@ def _fit_stacker_lgb(
         val_matrix_local: np.ndarray | None = None,
         val_targets_local: np.ndarray | None = None,
     ) -> lgb.Booster:
+        progress_print(
+            f"[train_stacker] fitting LightGBM booster on {train_matrix_local.shape[0]} sample(s) "
+            f"with {train_matrix_local.shape[1]} feature(s)"
+        )
         num_classes = len(CLASS_NAME_TO_ID)
         params = {
             "objective": "multiclass",
@@ -1580,13 +1584,21 @@ def _fit_stacker_lgb(
     if enable_shap_rfe and val_matrix is not None and val_targets is not None and feature_names is not None:
         if shap is None:
             raise ImportError("shap is required for SHAP-based LightGBM feature elimination")
+        progress_print(
+            f"[train_stacker] computing SHAP importances on {val_matrix.shape[0]} validation sample(s)"
+        )
         explainer = shap.TreeExplainer(model, feature_names=feature_names)
         shap_values = explainer.shap_values(val_matrix, check_additivity=False)
         shap_importance = _mean_abs_shap_importance(shap_values, len(feature_names))
         feature_selection = _select_features_from_shap(feature_names, shap_importance)
         selected_feature_names = feature_selection["selected_feature_names"]
+        progress_print(
+            f"[train_stacker] SHAP feature selection kept {len(selected_feature_names)}/"
+            f"{len(feature_names)} feature(s)"
+        )
         if len(selected_feature_names) != len(feature_names):
             selected_indices = [feature_names.index(name) for name in selected_feature_names]
+            progress_print("[train_stacker] refitting LightGBM booster on SHAP-selected features")
             model = _train_booster(
                 matrix[:, selected_indices],
                 targets,

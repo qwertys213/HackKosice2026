@@ -22,7 +22,13 @@ from .preprocessing import (
     summarize_channel,
 )
 from .runtime import ensure_runtime_context
-from .utils import ensure_dir
+from .utils import ensure_dir, progress_print
+
+
+def _feature_progress_interval(total_rows: int) -> int:
+    if total_rows <= 10:
+        return 1
+    return max(1, min(25, total_rows // 10))
 
 
 def _safe_corrcoef(first: np.ndarray, second: np.ndarray) -> float:
@@ -72,6 +78,9 @@ def _append_anomaly_scores(
     if len(matrix_np) < 4:
         anomaly_scores = np.zeros(len(matrix_np), dtype=np.float32)
     else:
+        progress_print(
+            f"[features] Fitting IsolationForest for anomaly scores on {len(matrix_np)} sample(s)"
+        )
         detector = IsolationForest(
             n_estimators=256,
             contamination="auto",
@@ -86,6 +95,7 @@ def _append_anomaly_scores(
             anomaly_scores = severity / max_severity
         else:
             anomaly_scores = np.zeros(len(severity), dtype=np.float32)
+        progress_print("[features] IsolationForest anomaly scoring completed")
 
     anomaly_frame = pd.DataFrame(
         {
@@ -456,8 +466,14 @@ def build_feature_tables_from_manifest(
     texture_size = int(config["preprocessing"]["texture_size"])
     clip_percentiles = config["preprocessing"]["clip_percentiles"]
     channel_names = list(config["data"]["required_channels"])
+    total_rows = int(len(manifest))
+    interval = _feature_progress_interval(total_rows)
 
-    for row in manifest.itertuples(index=False):
+    progress_print(
+        f"[features] Building tabular feature tables for {total_rows} sample(s)"
+    )
+
+    for index, row in enumerate(manifest.itertuples(index=False), start=1):
         raw_stack = load_required_stack(row._asdict(), config=config)
         normalized = preprocess_stack(
             raw_stack,
@@ -477,10 +493,17 @@ def build_feature_tables_from_manifest(
         summary_features = {"sample_id": row.sample_id}
         summary_features.update(extract_summary_features_from_stack(summary_stack, channel_names))
         summary_rows.append(summary_features)
+        if index == 1 or index == total_rows or index % interval == 0:
+            progress_print(
+                f"[features] Extracted tabular features for {index}/{total_rows} sample(s)"
+            )
 
     texture_frame = pd.DataFrame(texture_rows).sort_values("sample_id").reset_index(drop=True)
     summary_frame = pd.DataFrame(summary_rows).sort_values("sample_id").reset_index(drop=True)
-    return _append_anomaly_scores(texture_frame, summary_frame)
+    progress_print("[features] Finished per-sample feature extraction; scoring anomalies next")
+    texture_frame, summary_frame = _append_anomaly_scores(texture_frame, summary_frame)
+    progress_print("[features] Tabular feature tables completed")
+    return texture_frame, summary_frame
 
 
 def build_feature_tables(
@@ -497,14 +520,17 @@ def build_feature_tables(
     if cache_enabled(config):
         cached = read_feature_cache(*cache_paths)
         if cached is not None:
+            progress_print("[features] Reusing cached tabular feature tables")
             texture_frame, summary_frame = cached
             if "anomaly_score" not in texture_frame.columns or "anomaly_score" not in summary_frame.columns:
+                progress_print("[features] Cached tables missing anomaly scores; backfilling now")
                 texture_frame, summary_frame = _append_anomaly_scores(texture_frame, summary_frame)
                 write_feature_cache(*cache_paths, texture_frame, summary_frame)
             texture_frame.to_csv(texture_path, index=False)
             summary_frame.to_csv(summary_path, index=False)
             return texture_frame, summary_frame
 
+    progress_print("[features] Cache miss for tabular feature tables; rebuilding")
     texture_frame, summary_frame = build_feature_tables_from_manifest(manifest, config)
     if cache_enabled(config):
         write_feature_cache(*cache_paths, texture_frame, summary_frame)
